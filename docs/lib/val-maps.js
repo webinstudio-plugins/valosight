@@ -173,10 +173,19 @@ export const MAP_LIST = Object.values(VAL_MAPS);
 
 /**
  * Projects raw VALORANT / GRID world (x, y) coordinates into normalized 0..1000 map space.
+ * Accepts optional official GRID game.map.bounds ({ min: { x, y }, max: { x, y } }) for exact calibration.
  */
-export function worldToMapNormalized(mapId, worldX, worldY) {
+export function worldToMapNormalized(mapId, worldX, worldY, gridBounds = null) {
   const m = VAL_MAPS[String(mapId || "ascent").toLowerCase()] || VAL_MAPS.ascent;
-  const b = m.worldBounds;
+  const b =
+    gridBounds?.min && gridBounds?.max
+      ? {
+          minX: Number(gridBounds.min.x),
+          maxX: Number(gridBounds.max.x),
+          minY: Number(gridBounds.min.y),
+          maxY: Number(gridBounds.max.y),
+        }
+      : m.worldBounds;
   const nx = ((Number(worldX) - b.minX) / Math.max(1, b.maxX - b.minX)) * 840 + 80;
   const ny = ((Number(worldY) - b.minY) / Math.max(1, b.maxY - b.minY)) * 840 + 80;
   return {

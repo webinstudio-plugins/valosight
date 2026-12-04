@@ -90,3 +90,93 @@ test("parseValGridOrMatchJson parses both ValoSight match packs and official GRI
   assert.equal(parsed.utilityEvents[0].category, "placeable");
   assert.equal(parsed.sniperEvents.length, 1);
 });
+
+test("parseValGridOrMatchJson accurately joins official Cloud9 GRID interpolated supplements, teamId/side, and Outlaw/Operator kills", () => {
+  const feedLines = [
+    JSON.stringify({
+      occurredAt: "2025-01-20T00:32:50.000Z",
+      events: [
+        {
+          id: "freeze-1",
+          type: "round-ended-freezetime",
+          includesFullState: true,
+          seriesState: {
+            games: [
+              {
+                id: "g-lotus",
+                map: { name: "lotus", bounds: { min: { x: 300, y: -5500 }, max: { x: 11000, y: 6550 } } },
+                teams: [
+                  {
+                    id: "79",
+                    name: "Cloud9",
+                    side: "attacker",
+                    players: [{ id: "10636", name: "OXY", character: { name: "raze" }, inventory: [] }],
+                  },
+                  {
+                    id: "96",
+                    name: "G2 Esports",
+                    side: "defender",
+                    players: [
+                      {
+                        id: "2347",
+                        name: "JAWGEMO",
+                        character: { name: "jett" },
+                        inventory: [{ id: "outlaw", name: "Outlaw" }],
+                        position: { x: 6500, y: 1200 },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    JSON.stringify({
+      occurredAt: "2025-01-20T00:33:02.000Z",
+      events: [
+        {
+          id: "4f554aa0-real",
+          type: "player-used-ability",
+          actor: { state: { id: "10636", name: "OXY", teamId: "79", side: "attacker" } },
+          target: { type: "ability", state: { name: "boom-bot" } },
+        },
+      ],
+    }),
+    JSON.stringify({
+      occurredAt: "2025-01-20T00:33:16.000Z",
+      events: [
+        {
+          id: "kill-outlaw-1",
+          type: "player-killed-player",
+          actor: {
+            state: { id: "2347", name: "JAWGEMO", teamId: "96", side: "defender", game: { position: { x: 6500, y: 1200 } } },
+            stateDelta: { game: { weaponKills: { outlaw: 1 } } },
+          },
+          target: { state: { id: "10636", name: "OXY", game: { position: { x: 7400, y: 3100 } } } },
+        },
+      ],
+    }),
+  ].join("\n");
+
+  const suppLines = JSON.stringify({
+    grid_event_id: "4f554aa0-real",
+    game_id: "g-lotus",
+    ability: "boom-bot",
+    interpolated: { position: { x: 2437.3, y: 2315.4, z: 402.3 }, view: { x: 0.85, y: 0.51, z: -0.08 } },
+  });
+
+  const c9 = parseValGridOrMatchJson(feedLines, suppLines, "Cloud9");
+  assert.equal(c9.teamName, "Cloud9");
+  assert.equal(c9.isSelfScout, true);
+  assert.equal(c9.utilityEvents[0].side, "attack");
+  assert.equal(c9.utilityEvents[0].agent, "Raze");
+  assert.equal(c9.utilityEvents[0].ability, "Boom Bot");
+  assert.equal(c9.utilityEvents[0].roundPhase, "0-20s");
+
+  const g2 = parseValGridOrMatchJson(feedLines, suppLines, "G2 Esports");
+  assert.ok(g2.sniperEvents.length >= 1);
+  assert.equal(g2.sniperEvents[0].weapon, "Outlaw");
+  assert.equal(g2.sniperEvents[0].side, "defense");
+});

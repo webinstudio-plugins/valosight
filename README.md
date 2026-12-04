@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-0095FF.svg)](./LICENSE)
 [![Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-0B101B.svg)](https://webinstudio-plugins.github.io/valosight/)
 [![GRID Compatible](https://img.shields.io/badge/GRID_Esports-VALORANT_%2B_Supplements-FF4655.svg)](#3-cloud9--cloud9-game-changers-self-scouting--grid-telemetry-ingestion)
-[![Tests](https://img.shields.io/badge/Unit_Tests-5%2F5_Passing-146E51.svg)](#quick-start-15-seconds-locally)
+[![Tests](https://img.shields.io/badge/Unit_Tests-6%2F6_Passing-146E51.svg)](#quick-start-15-seconds-locally)
 
 > **Built for Cloud9 × JetBrains: Sky's The Limit Hackathon 2026 — Category 1 (VALORANT / Game Changers: Tactical Scouting, Utility Placement & Operator Profiler)**
 
@@ -55,14 +55,14 @@ Requires **Node.js 20+** (zero `npm install` needed):
 git clone https://github.com/webinstudio-plugins/valosight.git
 cd valosight
 
-# Run all 5 tactical scouting & GRID parser unit tests
+# Run all 6 tactical scouting & official GRID .jsonl / supplement unit tests
 npm test
 
 # Start local server at http://127.0.0.1:3110
 npm start
 
-# Optional: Parse local Cloud9 official GRID VALORANT feeds + supplements via STL_DATA_DIR
-STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --series 2748702 --team "Cloud9"
+# Optional: Stream official Cloud9 GRID VALORANT .jsonl.zst feeds + ability supplements directly via STL_DATA_DIR (zero decompression, zero redistribution)
+STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --team "Cloud9" --limit 3
 ```
 
 ### JetBrains WebStorm 2026.3 Integration
