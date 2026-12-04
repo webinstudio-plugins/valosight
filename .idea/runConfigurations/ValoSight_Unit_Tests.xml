@@ -1,0 +1,5 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="ValoSight Unit Tests" type="NodeJSConfigurationType" application-parameters="--test test/val-analytics.test.mjs" working-dir="$PROJECT_DIR$">
+    <method v="2" />
+  </configuration>
+</component>
