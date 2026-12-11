@@ -62,7 +62,7 @@ function validatePack(pack) {
     const valid = e && Object.hasOwn(VAL_MAPS, e.map) && ["attack","defense"].includes(e.side) &&
       ROUND_PHASES.slice(1).some(p => p.id === e.roundPhase) && [e.callout,e.player,e.agent].every(string) &&
       [e.x,e.y].every(v => number(v) && v >= 0 && v <= 1000) && integer(e.count) && integer(e.rounds) && e.rounds > 0 &&
-      (sniper ? ["Operator","Outlaw"].includes(e.weapon) && ["aggressive","passive"].includes(e.angleStyle) &&
+      (sniper ? ["Operator","Outlaw","Chamber","Tour De Force"].includes(e.weapon) && ["aggressive","passive"].includes(e.angleStyle) &&
         [e.dx,e.dy,e.buyRatePct].every(number) : string(e.ability) && categories.some(c => c.id === e.category));
     if (!valid) throw Error("An event has invalid map, timing, position, player, or frequency data.");
   }
