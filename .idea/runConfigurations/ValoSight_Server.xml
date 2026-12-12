@@ -1,5 +1,6 @@
 <component name="ProjectRunConfigurationManager">
   <configuration default="false" name="ValoSight Server" type="NodeJSConfigurationType" path-to-js-file="server.js" working-dir="$PROJECT_DIR$">
+    <envs><env name="CUDA_VISIBLE_DEVICES" value="" /></envs>
     <method v="2" />
   </configuration>
 </component>

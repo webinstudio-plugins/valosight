@@ -1,5 +1,12 @@
 <component name="ProjectRunConfigurationManager">
-  <configuration default="false" name="ValoSight Unit Tests" type="NodeJSConfigurationType" application-parameters="--test test/val-analytics.test.mjs" working-dir="$PROJECT_DIR$">
+  <configuration default="false" name="ValoSight Unit Tests" type="js.build_tools.npm">
+    <package-json value="$PROJECT_DIR$/package.json" />
+    <command value="run" />
+    <scripts>
+      <script value="test" />
+    </scripts>
+    <node-interpreter value="project" />
+    <envs><env name="CUDA_VISIBLE_DEVICES" value="" /></envs>
     <method v="2" />
   </configuration>
 </component>

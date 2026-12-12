@@ -1,4 +1,5 @@
 import http from "node:http";
+import process from "node:process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,13 +18,25 @@ const MIME = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".md": "text/markdown; charset=utf-8",
+  ".ttf": "font/ttf",
+  ".woff2": "font/woff2",
 };
 
 const server = http.createServer((req, res) => {
-  const urlPath = (req.url || "/").split("?")[0];
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  } catch {
+    res.writeHead(400);
+    return res.end("Invalid URL");
+  }
+  if (urlPath.includes("\0")) {
+    res.writeHead(400);
+    return res.end("Invalid path");
+  }
   const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
   const fullPath = path.resolve(DOCS_DIR, rel);
-  if (!fullPath.startsWith(DOCS_DIR)) {
+  if (!fullPath.startsWith(DOCS_DIR + path.sep)) {
     res.writeHead(403);
     return res.end("Forbidden");
   }
@@ -33,11 +46,11 @@ const server = http.createServer((req, res) => {
       return res.end("Not found");
     }
     const ext = path.extname(fullPath).toLowerCase();
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream", "X-Content-Type-Options": "nosniff" });
     res.end(data);
   });
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`ValoSight listening at http://127.0.0.1:${PORT}`);
+  console.log(`ValoSight listening at http://127.0.0.1:${server.address().port}`);
 });

@@ -1,125 +1,93 @@
 #!/usr/bin/env node
-/**
- * ValoSight Local Cloud9 GRID Starter Connector (Zero-Redistribution Compliant).
- * Streams official zstd-compressed (.jsonl.zst) or plain (.jsonl) GRID VALORANT feeds
- * AND val-ability-supplements directly from STL_DATA_DIR (default: ../stl-hackathon-2026-grid-starter)
- * using Node's built-in Zstandard stream decoder (zero npm install, zero disk decompression)
- * and writes a ready-to-import ValoSight JSON pack to data-local/ (gitignored).
- *
- * Usage:
- *   STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --team "Cloud9" --limit 3
- *   STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --series 2748750 --team "Cloud9"
- */
+// Local-only GRID connector. Stream the feed and free each supplement index
+// before reading the next series. Raw compressed data is never written out.
 import fs from "node:fs";
+import process from "node:process";
 import path from "node:path";
 import zlib from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 import readline from "node:readline";
-import process from "node:process";
 import { createValGridStreamParser } from "../docs/lib/val-grid-parser.js";
+import { exportDossier } from "../docs/lib/dossier.js";
+import { canonical } from "../docs/lib/integrity.js";
 
+process.env.CUDA_VISIBLE_DEVICES = "";
+const root = fileURLToPath(new URL("../",import.meta.url));
 const args = process.argv.slice(2);
-const getArg = (flag, def = "") => {
+function option(flag, fallback = "") {
   const i = args.indexOf(flag);
-  return i >= 0 && args[i + 1] ? args[i + 1] : def;
-};
-
-const dataDir = path.resolve(process.env.STL_DATA_DIR || "../stl-hackathon-2026-grid-starter");
-const seriesArg = getArg("--series", "");
-const teamName = getArg("--team", "");
-const limit = Math.max(1, Number(getArg("--limit", "5")) || 5);
-const outFile = path.resolve(getArg("--out", "./data-local/val-grid-dossier.json"));
-
-function openJsonlLines(filePath) {
-  const raw = fs.createReadStream(filePath);
-  const input = filePath.endsWith(".zst") ? raw.pipe(zlib.createZstdDecompress()) : raw;
-  return readline.createInterface({ input, crlfDelay: Infinity });
+  if (i < 0) return fallback;
+  if (!args[i+1] || args[i+1].startsWith("--")) throw new Error(`Missing value for ${flag}.`);
+  return args[i+1].trim();
 }
 
-function discoverSeriesFromCsv(csvPath, teamFilter, maxCount) {
-  if (!fs.existsSync(csvPath)) return [];
-  const lines = fs.readFileSync(csvPath, "utf8").split(/\r?\n/).filter(Boolean);
-  const matched = [];
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (teamFilter && !line.toLowerCase().includes(teamFilter.toLowerCase())) continue;
-    const id = line.split(",")[0]?.trim();
-    if (id && /^\d+$/.test(id)) matched.push(id);
-    if (matched.length >= maxCount) break;
-  }
-  return matched;
+function findFeed(directory, name) {
+  const plain = path.join(directory,name + ".jsonl");
+  return [plain + ".zst",plain].find(file => fs.existsSync(file));
 }
 
-if (!seriesArg && !teamName) {
-  console.log("ValoSight Local GRID Connector (streams .jsonl.zst directly; zero data redistribution)");
-  console.log("Usage:");
-  console.log("  STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --team \"Cloud9\" --limit 3");
-  console.log("  STL_DATA_DIR=../stl-hackathon-2026-grid-starter npm run import:grid -- --series 2748750 --team \"Cloud9\"");
-  process.exit(0);
+async function streamFile(file, parser, supplement) {
+  const compressed = file.endsWith(".zst");
+  if (compressed && !zlib.createZstdDecompress) throw new Error("Use a Node version with zstd support (tested on Node 24) or supply plain JSONL.");
+  const transforms = compressed ? [zlib.createZstdDecompress()] : [];
+  await pipeline(fs.createReadStream(file), ...transforms, async input => {
+    const lines = readline.createInterface({ input, crlfDelay:Infinity });
+    for await (const line of lines) parser.parseLine(line,supplement);
+  });
 }
 
-const ids = seriesArg
-  ? seriesArg.split(",").map((s) => s.trim()).filter(Boolean)
-  : discoverSeriesFromCsv(path.join(dataDir, "val", "series.csv"), teamName, limit);
-
-if (!ids.length) {
-  console.error(`No matching VALORANT series found in ${path.join(dataDir, "val", "series.csv")} for "${teamName}".`);
-  process.exit(1);
-}
-
-const supplements = new Map();
-const feedPaths = [];
-
-for (const id of ids) {
-  const zstFeed = path.join(dataDir, "val", `events_${id}_grid.jsonl.zst`);
-  const plainFeed = path.join(dataDir, "val", `events_${id}_grid.jsonl`);
-  const feedPath = fs.existsSync(zstFeed) ? zstFeed : fs.existsSync(plainFeed) ? plainFeed : "";
-  if (!feedPath) {
-    if (seriesArg) {
-      console.error(`GRID feed file not found: ${zstFeed} (or ${plainFeed})`);
-      process.exit(1);
+async function discover(csv, team, limit) {
+  if (!fs.existsSync(csv)) throw new Error("Missing val/series.csv. Check STL_DATA_DIR or specify --series.");
+  const ids = new Set();
+  const input = fs.createReadStream(csv,"utf8");
+  try {
+    for await (const line of readline.createInterface({input,crlfDelay:Infinity})) {
+      const id = line.split(",")[0]?.trim().replaceAll('"',"");
+      if (/^\d+$/.test(id) && line.toLowerCase().includes(team.toLowerCase())) ids.add(id);
+      if (ids.size >= limit) break;
     }
-    continue;
-  }
-  feedPaths.push(feedPath);
+  } finally { input.destroy(); }
+  return [...ids];
+}
 
-  const zstSupp = path.join(dataDir, "val-ability-supplements", `${id}.jsonl.zst`);
-  const plainSupp = path.join(dataDir, "val-ability-supplements", `${id}.jsonl`);
-  const suppPath = fs.existsSync(zstSupp) ? zstSupp : fs.existsSync(plainSupp) ? plainSupp : "";
-  if (suppPath) {
-    for await (const line of openJsonlLines(suppPath)) {
-      const t = line.trim();
-      if (!t) continue;
-      try {
-        const s = JSON.parse(t);
-        if (s.grid_event_id) supplements.set(String(s.grid_event_id), s);
-      } catch {
-        // skip malformed supplement line
-      }
+async function main() {
+  const dir = path.resolve(process.env.STL_DATA_DIR || "./stl-hackathon-2026-grid-starter");
+  const series = option("--series"), team = option("--team");
+  if ((!series && !team) || args.includes("--help")) {
+    console.log('Set STL_DATA_DIR to the starter directory, then run npm run import:grid -- --team "Cloud9" --limit 3 [--series 123,456] [--out data-local/report.json]');
+    return;
+  }
+  const limit = Number(option("--limit","5"));
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("--limit must be a positive integer.");
+  const out = path.resolve(option("--out","./data-local/val-grid-dossier.json"));
+  const rel = path.relative(root,out);
+  if (!out.endsWith(".json") || path.isAbsolute(rel) || /^(\.\.|docs|\.git|\.idea|assets|test|scripts)([\\/]|$)/i.test(rel)
+    || rel === "package.json") throw new Error("Write a local JSON file outside published and source directories, e.g. data-local/report.json.");
+  const ids = series ? [...new Set(series.split(",").map(s=>s.trim()))] : await discover(path.join(dir,"val","series.csv"),team,limit);
+  if (!ids.length || !ids.every(id=>typeof id==="string" && /^\d+$/.test(id))) throw new Error("No matching numeric VALORANT series IDs.");
+  const parser = createValGridStreamParser();
+  let total = 0;
+  for (const id of ids) {
+    const feed = findFeed(path.join(dir,"val"),`events_${id}_grid`);
+    if (!feed) {
+      if (series) throw new Error(`Missing val/events_${id}_grid.jsonl[.zst].`);
+      continue;
     }
+    parser.beginSeries();
+    const supplements = findFeed(path.join(dir,"val-ability-supplements"),id);
+    if (supplements) await streamFile(supplements,parser,true);
+    await streamFile(feed,parser,false);
+    total++;
   }
+  if (!total) throw new Error("No usable GRID feeds found. Check STL_DATA_DIR.");
+  const d = parser.finalize(team);
+  const payload = exportDossier(d);
+  fs.mkdirSync(path.dirname(out),{recursive:true});
+  fs.writeFileSync(out,canonical(payload) + "\n","utf8");
+  console.log(`${d.sourceLabel} · ${d.teamName} · ${total} series · ${d.roundsAnalyzed} rounds · ${d.utilityEvents.length} utility clusters · ${d.sniperEvents.length} angles`);
+  console.log(`${d.diagnostics.joined}/${d.diagnostics.supplements} supplement joins · ${d.diagnostics.malformed} malformed · ${d.diagnostics.invalid} invalid · ${d.diagnostics.outOfBounds} outside map`);
+  console.log(`Dataset SHA-256 ${d.datasetDigest}\nExport SHA-256  ${payload.checksum}\nSaved ${rel}`);
 }
 
-if (!feedPaths.length) {
-  console.error("No readable VALORANT GRID feed files found in STL_DATA_DIR.");
-  process.exit(1);
-}
-
-const parser = createValGridStreamParser(supplements);
-for (const fp of feedPaths) {
-  for await (const line of openJsonlLines(fp)) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      parser.processEnvelope(JSON.parse(t));
-    } catch {
-      // skip malformed line
-    }
-  }
-}
-
-const dossier = parser.finalize(teamName);
-fs.mkdirSync(path.dirname(outFile), { recursive: true });
-fs.writeFileSync(outFile, JSON.stringify(dossier, null, 2), "utf8");
-console.log(
-  `Built ValoSight GRID dossier for ${dossier.teamName} (${feedPaths.length} series, ${supplements.size} supplement joins, ${dossier.utilityEvents.length} utility clusters, ${dossier.sniperEvents.length} sniper angles) -> ${outFile}`
-);
+main().catch(error => { console.error(error.message); process.exitCode = 1; });

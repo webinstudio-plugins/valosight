@@ -7,6 +7,7 @@ export const UTILITY_CATEGORIES = [
   { id: "smokes", label: "Smokes", priority: 3, color: "#8B5CF6", description: "Omen Dark Cover, Clove Ruse, Astra Stars" },
   { id: "stall", label: "Reactive Stall", priority: 4, color: "#F59E0B", description: "Nanoswarm, Razorvine, Slow Orb, Snake Bite" },
   { id: "flashes", label: "Flashes", priority: 5, color: "#10B981", description: "FLASH/drive, Flashpoint, Paranoia, Guiding Light" },
+  { id: "other", label: "Other", priority: 6, color: "#92A3BA", description: "Unclassified ability casts" },
 ];
 
 export const CATEGORY_MAP = new Map(UTILITY_CATEGORIES.map((c) => [c.id, c]));
@@ -16,6 +17,7 @@ export const ROUND_PHASES = [
   { id: "0-20s", label: "0–20s Early" },
   { id: "20-40s", label: "20–40s Mid" },
   { id: "40s+", label: "40s+ Late / Post" },
+  { id: "unknown", label: "Untimed" },
 ];
 
 // Clean architectural tactical floorplans for SVG rendering (0..1000 x 0..1000)
@@ -171,6 +173,28 @@ export const VAL_MAPS = {
 
 export const MAP_LIST = Object.values(VAL_MAPS);
 
+export function classifyPhase(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "unknown";
+  return seconds < 20 ? "0-20s" : seconds < 40 ? "20-40s" : "40s+";
+}
+
+const finitePair = point => Number.isFinite(point?.x) && Number.isFinite(point?.y);
+export const validBounds = bounds => finitePair(bounds?.min) && finitePair(bounds?.max)
+  && bounds.min.x < bounds.max.x && bounds.min.y < bounds.max.y;
+
+// Imports must pass a range check before the compatibility projector clamps.
+export function projectPosition(mapId, pos, bounds) {
+  if (!Object.hasOwn(VAL_MAPS, mapId) || !finitePair(pos)) return null;
+  if (pos.normalized === true) {
+    return Math.min(pos.x, pos.y) >= 0 && Math.max(pos.x, pos.y) <= 1000 ? { x: pos.x, y: pos.y } : null;
+  }
+  if (bounds != null && !validBounds(bounds)) return null;
+  const { minX, minY, maxX, maxY } = VAL_MAPS[mapId].worldBounds;
+  const { min, max } = bounds || { min: { x: minX, y: minY }, max: { x: maxX, y: maxY } };
+  if (pos.x < min.x || pos.y < min.y || pos.x > max.x || pos.y > max.y) return null;
+  return worldToMapNormalized(mapId, pos.x, pos.y, bounds);
+}
+
 /**
  * Projects raw VALORANT / GRID world (x, y) coordinates into normalized 0..1000 map space.
  * Accepts optional official GRID game.map.bounds ({ min: { x, y }, max: { x, y } }) for exact calibration.
@@ -178,7 +202,7 @@ export const MAP_LIST = Object.values(VAL_MAPS);
 export function worldToMapNormalized(mapId, worldX, worldY, gridBounds = null) {
   const m = VAL_MAPS[String(mapId || "ascent").toLowerCase()] || VAL_MAPS.ascent;
   const b =
-    gridBounds?.min && gridBounds?.max
+    validBounds(gridBounds)
       ? {
           minX: Number(gridBounds.min.x),
           maxX: Number(gridBounds.max.x),

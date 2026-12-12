@@ -1,11 +1,13 @@
 {
   "name": "valosight",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "description": "VALORANT & Game Changers Tactical Scouting: Utility Placement Heatmaps & Operator Sniper Profiler (Cloud9 x JetBrains Hackathon 2026)",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/val-analytics.test.mjs",
+    "test": "node --test",
+    "test:browser": "node --test test/browser.test.mjs",
+    "screenshots": "node scripts/capture.mjs",
     "import:grid": "node scripts/build-val-pack.mjs"
   },
   "license": "MIT",

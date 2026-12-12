@@ -1,503 +1,398 @@
-// Official Cloud9 GRID VALORANT Event Feed (.jsonl / .jsonl.zst stream) + Ability Supplement Parser
-// Supports:
-//  1) Official Cloud9 GRID events_<seriesId>_grid.jsonl + val-ability-supplements/<seriesId>.jsonl
-//     (exact grid_event_id join with interpolated.position / interpolated.view, map.bounds, teamId/playerId lookup,
-//      defender/attacker side normalization, freeze-time elapsed round clock, and Operator/Outlaw buy & kill vectors)
-//  2) Compact ValoSight JSON match/dossier packs (for instant coach imports & testing)
+// Cloud9 GRID event / ability supplement join. Browser and CLI share this
+// state machine. Only per-round facts and named tactical observations survive.
+import { VAL_MAPS, classifyPhase, projectPosition, resolveNearestCallout, validBounds } from "./val-maps.js";
+import { classifyAbility, titleCase } from "./abilities.js";
+import { classifyBuy } from "./statistics.js";
+import { diagnosticsKeys, makeDossier, readDossier, STYLES } from "./dossier.js";
+export { SAMPLE_VAL_GRID_PACK } from "./calibration.js";
 
-import { VAL_MAPS, resolveNearestCallout, worldToMapNormalized } from "./val-maps.js";
-
-const ABILITY_META = {
-  trapwire: { name: "Trapwire", category: "placeable" },
-  spycam: { name: "Spycam", category: "placeable" },
-  alarmbot: { name: "Alarmbot", category: "placeable" },
-  turret: { name: "Turret", category: "placeable" },
-  trademark: { name: "Trademark", category: "placeable" },
-  shear: { name: "Shear Wall", category: "placeable" },
-  "barrier-orb": { name: "Barrier Orb", category: "placeable" },
-  "gravnet": { name: "GravNet", category: "placeable" },
-  "sonic-sensor": { name: "Sonic Sensor", category: "placeable" },
-  "barrier-mesh": { name: "Barrier Mesh", category: "placeable" },
-  stars: { name: "Astra Star", category: "placeable" },
-  "recon-bolt": { name: "Recon Bolt", category: "recon" },
-  "owl-drone": { name: "Owl Drone", category: "recon" },
-  haunt: { name: "Haunt", category: "recon" },
-  prowler: { name: "Prowler", category: "recon" },
-  dizzy: { name: "Dizzy", category: "recon" },
-  "boom-bot": { name: "Boom Bot", category: "recon" },
-  "zero-point": { name: "ZERO/point", category: "recon" },
-  "stealth-drone": { name: "Stealth Drone", category: "recon" },
-  "dark-cover": { name: "Dark Cover", category: "smokes" },
-  "cyber-cage": { name: "Cyber Cage", category: "smokes" },
-  "toxic-screen": { name: "Toxic Screen", category: "smokes" },
-  "poison-cloud": { name: "Poison Cloud", category: "smokes" },
-  cloudburst: { name: "Cloudburst", category: "smokes" },
-  ruse: { name: "Ruse", category: "smokes" },
-  "sky-smoke": { name: "Sky Smoke", category: "smokes" },
-  "nebula-dissipate": { name: "Nebula", category: "smokes" },
-  "high-tide": { name: "High Tide", category: "smokes" },
-  nanoswarm: { name: "Nanoswarm", category: "stall" },
-  razorvine: { name: "Razorvine", category: "stall" },
-  "slow-orb": { name: "Slow Orb", category: "stall" },
-  "snake-bite": { name: "Snake Bite", category: "stall" },
-  "paint-shells": { name: "Paint Shells", category: "stall" },
-  "frag-ment": { name: "FRAG/ment", category: "stall" },
-  "aftershock": { name: "Aftershock", category: "stall" },
-  "mosh-pit": { name: "Mosh Pit", category: "stall" },
-  "guided-salvo": { name: "Guided Salvo", category: "stall" },
-  "flash-drive": { name: "FLASH/drive", category: "flashes" },
-  paranoia: { name: "Paranoia", category: "flashes" },
-  flashpoint: { name: "Flashpoint", category: "flashes" },
-  "arc-rose": { name: "Arc Rose", category: "flashes" },
-  "guiding-light": { name: "Guiding Light", category: "flashes" },
-  blindside: { name: "Blindside", category: "flashes" },
-  curveball: { name: "Curveball", category: "flashes" },
-  leer: { name: "Leer", category: "flashes" },
+const record = obj => obj !== null && typeof obj === "object" && !Array.isArray(obj);
+const list = items => Array.isArray(items) ? items.filter(record) : [];
+const str = v => typeof v === "string" || Number.isSafeInteger(v) ? String(v).trim().slice(0,160) : "";
+const nameOf = value => str(value?.name ?? value);
+const sideOf = side => /^(attack|attacker|atk)$/i.test(str(side)) ? "attack"
+  : /^(defense|defence|defender|def)$/i.test(str(side)) ? "defense" : "unknown";
+const weaponOf = v => {
+  const value=nameOf(v).split(/[._:/\s-]/).at(-1);
+  return /^operator$/i.test(value) ? "Operator" : /^outlaw$/i.test(value) ? "Outlaw" : "";
 };
+const at = p => p?.game?.position || p?.position;
+const timeOf = t => typeof t === "string" ? Date.parse(t) : NaN;
+const same = (a,b) => a.toLowerCase() === b.toLowerCase();
 
-function titleCase(str) {
-  return String(str || "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\b\w/g, (ch) => ch.toUpperCase())
-    .trim();
+function resolveBuy(team, number) {
+  const players = list(team.players);
+  const equipment = players.map(p => p.equipmentValue ?? p.loadoutValue ?? p.inventory?.value ?? p.game?.equipmentValue);
+  const avg = equipment.length && equipment.every(v => Number.isFinite(v) && v >= 0)
+    ? equipment.reduce((sum,v) => sum + v, 0) / equipment.length : undefined;
+  return classifyBuy({
+    buy: team.buyState ?? team.buyType ?? team.economyState ?? team.economy?.buyType ?? team.economy,
+    number, bonus: team.isBonus, force: team.isForceBuy, equipmentValue: team.averageEquipmentValue ?? avg,
+  });
 }
 
-function classifyAbility(rawAbility) {
-  const key = String(rawAbility || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-  if (ABILITY_META[key]) return ABILITY_META[key];
-  const nice = titleCase(rawAbility) || "Ability";
-  if (/wire|bot|turret|wall|trip|trap|trademark|sensor|mesh|cam/.test(key)) return { name: nice, category: "placeable" };
-  if (/recon|haunt|eye|drone|dizzy|prowler|point/.test(key)) return { name: nice, category: "recon" };
-  if (/smoke|cover|cage|cloud|ruse|nebula|screen|tide/.test(key)) return { name: nice, category: "smokes" };
-  if (/swarm|molly|orb|bite|vine|paint|mosh|salvo|frag|shock|seize/.test(key)) return { name: nice, category: "stall" };
-  return { name: nice, category: "flashes" };
+function addHolder(entry, player, agent, weapon, start) {
+  const existing = entry.holders.find(h => h.player === player && h.weapon === weapon);
+  if (existing) {
+    existing.start ||= start;
+    if (agent !== "Unknown") existing.agent = agent;
+  } else entry.holders.push({ player, agent, weapon, start });
 }
 
-function normalizeSide(rawSide) {
-  const s = String(rawSide || "").toLowerCase();
-  if (s === "attack" || s === "attacker" || s === "atk") return "attack";
-  return "defense";
+function readKill(ev, actor, game) {
+  const delta = ev.actor?.stateDelta?.game?.weaponKills ?? ev.actor?.stateDelta?.series?.weaponKills;
+  const current = actor.game?.weaponKills || actor.series?.weaponKills;
+  const id = str(actor.id || actor.name || ev.player);
+  const last = game.kills.get(id) || { operator: 0, outlaw: 0 };
+  let weapon = weaponOf(ev.weapon || ev.weaponName);
+  for (const key of ["operator","outlaw"]) {
+    const change = Number(delta?.[key]) || 0;
+    const total = Number(current?.[key]);
+    if (!weapon && (delta ? change > 0 : total > last[key])) weapon = weaponOf(key);
+    last[key] = Math.max(last[key], Number.isFinite(total) ? total : last[key] + change);
+  }
+  game.kills.set(id,last);
+  return weapon;
 }
 
-function classifyPhase(roundClockSec) {
-  const sec = Number(roundClockSec);
-  if (!Number.isFinite(sec) || sec <= 20) return "0-20s";
-  if (sec <= 40) return "20-40s";
-  return "40s+";
+function groupRows(teamRounds, sniper) {
+  const groups = new Map();
+  teamRounds.forEach((r,i) => {
+    for (const event of r.observations) {
+      const { second, ...row } = event;
+      if (!!row.weapon !== sniper) continue;
+      const heading = sniper && (row.dx || row.dy) ? Math.round(Math.atan2(row.dy,row.dx) * 8 / Math.PI) : null;
+      const key = JSON.stringify([r.map,r.side,row.roundPhase,row.agent,row.player,row.ability,row.weapon,row.angleStyle,row.callout,heading,row.basis]);
+      if (!groups.has(key)) groups.set(key,{ ...row, map:r.map, side:r.side, hits:[] });
+      const cluster = groups.get(key), prior = cluster.hits.at(-1);
+      const hit = [i,second];
+      if (row.x!==cluster.x || row.y!==cluster.y || row.dx!==cluster.dx || row.dy!==cluster.dy) {
+        hit.push(row.x,row.y);
+        if (sniper) hit.push(row.dx,row.dy);
+      }
+      if (prior?.[0] === i) {
+        if (second != null && (prior[1] == null || second < prior[1])) cluster.hits[cluster.hits.length-1]=hit;
+      } else cluster.hits.push(hit);
+    }
+  });
+  return [...groups.values()].sort((a,b) => b.hits.length - a.hits.length);
 }
 
-function normalizeMapId(rawMap) {
-  const m = String(rawMap || "ascent").toLowerCase().trim();
-  return VAL_MAPS[m] ? m : "ascent";
-}
-
-/**
- * Stateful streaming accumulator for official Cloud9 GRID VALORANT feeds + ability supplements.
- * Shared by both in-browser parseValGridOrMatchJson() and Node .jsonl.zst streaming CLI.
- */
 export function createValGridStreamParser(supplementMap = new Map()) {
-  const rawUtility = [];
-  const rawSnipers = [];
-  const teamCounts = new Map();
-  const teamNamesById = new Map();
-  const playerMetaById = new Map(); // playerId -> { name, agent, teamId }
-  const mapBoundsByGameId = new Map();
-  const mapNameByGameId = new Map();
-  const prevWeaponKills = new Map(); // `${gameId}:${playerId}` -> { operator, outlaw }
-  const sniperBuyRounds = new Map(); // teamName -> Set<roundKey>
-  const teamRoundsSeen = new Map(); // teamName -> Set<roundKey>
+  const diagnostics = Object.fromEntries(diagnosticsKeys.map(k => [k,0]));
+  const games = [], names = new Map(), gameIds = new Map(), seen = new Set();
+  let currentId = "", supplements = supplementMap;
+  diagnostics.supplements = supplements.size;
 
-  let currentMap = "ascent";
-  let currentBounds = null;
-  let currentGameId = "default";
-  let roundCounter = 0;
-  let roundLiveStartMs = null;
-  const gameIdsSeen = new Set();
+  function beginSeries() {
+    names.clear();
+    gameIds.clear();
+    seen.clear();
+    currentId = "";
+    supplements = new Map();
+  }
 
-  function ingestStateMetadata(state) {
-    if (!state) return;
-    for (const t of state.teams || []) {
-      if (t?.id && t?.name) teamNamesById.set(String(t.id), String(t.name).trim());
+  function addSupplement(s) {
+    const id = str(s?.grid_event_id);
+    if (!id || !record(s)) { diagnostics.invalid++; return; }
+    if (supplements.has(id)) { diagnostics.duplicates++; return; }
+    supplements.set(id, { game_id:str(s.game_id), ability:str(s.ability), position:s.interpolated?.position ?? s.position,
+      view:s.interpolated?.view, round_clock_sec:s.round_clock_sec, occurred_at:s.occurred_at });
+    diagnostics.supplements++;
+  }
+
+  function parseLine(line, supplement = false) {
+    const t = line.trim();
+    if (!t) return;
+    let value;
+    try { value = JSON.parse(t); } catch { diagnostics.malformed++; return; }
+    if (supplement) addSupplement(value);
+    else processEnvelope(value);
+  }
+
+  function gameFor(id) {
+    if (!gameIds.has(id)) {
+      const g = { id, index: games.length, map:"", bounds:null, teams:new Map(), players:new Map(), kills:new Map(), rounds:[] };
+      games.push(g);
+      gameIds.set(id,g);
     }
-    const games = state.games || [];
-    if (!games.length) return;
-    const latestGame = games[games.length - 1];
-    if (latestGame?.id) {
-      currentGameId = String(latestGame.id);
-      gameIdsSeen.add(currentGameId);
+    return gameIds.get(id);
+  }
+
+  function updateMap(game, map) {
+    if (!map) return;
+    const id = nameOf(map).toLowerCase();
+    if (id && game.map !== id) { game.map = id; game.bounds = null; }
+    if (map.bounds != null) {
+      if (!validBounds(map.bounds)) diagnostics.invalid++;
+      game.bounds = map.bounds;
     }
-    for (const g of games) {
-      const gid = String(g.id || currentGameId);
-      if (g.map?.name) {
-        const mName = String(g.map.name).toLowerCase();
-        mapNameByGameId.set(gid, mName);
-        if (gid === currentGameId) currentMap = mName;
+  }
+
+  function metadata(state) {
+    for (const team of list(state?.teams)) if (str(team.id) && nameOf(team)) names.set(str(team.id), nameOf(team));
+    const gameList = list(state?.games);
+    for (const g of gameList) {
+      const id = str(g.id) || currentId || "default";
+      const game = gameFor(id);
+      updateMap(game,g.map);
+      for (const team of list(g.teams)) {
+        const tid = str(team.id);
+        const name = nameOf(team) || names.get(tid);
+        if (!name) continue;
+        if (tid) names.set(tid,name);
+        const side = sideOf(team.side || game.teams.get(name)?.side);
+        game.teams.set(name, { name, side });
+        for (const p of list(team.players)) {
+          const pid = str(p.id);
+          if (!pid) continue;
+          const saved = game.players.get(pid);
+          game.players.set(pid, { team:name, player:nameOf(p) || saved?.player, agent:titleCase(nameOf(p.character)) || saved?.agent });
+        }
       }
-      if (g.map?.bounds?.min && g.map?.bounds?.max) {
-        mapBoundsByGameId.set(gid, g.map.bounds);
-        if (gid === currentGameId) currentBounds = g.map.bounds;
-      }
-      for (const t of g.teams || []) {
-        if (t?.id && t?.name) teamNamesById.set(String(t.id), String(t.name).trim());
-        for (const p of t.players || []) {
-          if (!p?.id) continue;
-          const prev = playerMetaById.get(String(p.id)) || {};
-          playerMetaById.set(String(p.id), {
-            name: String(p.name || prev.name || "Player").trim(),
-            agent: titleCase(p.character?.name || prev.agent || "Flex"),
-            teamId: String(t.id || prev.teamId || ""),
-          });
+    }
+    if (gameList.length) currentId = str(gameList.at(-1).id) || currentId || "default";
+    return gameList;
+  }
+
+  function ensureTeam(round, team, side) {
+    let r = round.teams.get(team);
+    if (!r) {
+      r = { map:round.map, side, game:round.game, number:round.number, won:null,
+        inventory:false, buy:classifyBuy({ number:round.number }), holders:[], observations:[] };
+      round.teams.set(team,r);
+    }
+    if (side !== "unknown") r.side = side;
+    if (round.winner) r.won = same(team,round.winner);
+    return r;
+  }
+
+  function openRound(game, number, stamp) {
+    const r = { game:game.index, map:game.map, number, teams:new Map(), stamp, freeze:false };
+    game.rounds.push(r);
+    for (const {name,side} of game.teams.values()) ensureTeam(r, name, side);
+    return r;
+  }
+
+  function snapshot(game, round, stateTeams, freeze) {
+    for (const t of list(stateTeams)) {
+      const name = nameOf(t) || names.get(str(t.id));
+      if (!name) continue;
+      const r = ensureTeam(round,name,sideOf(t.side ?? game.teams.get(name)?.side));
+      const buy = resolveBuy(t,round.number);
+      if (buy !== "Unknown") r.buy = buy;
+      if (!freeze) continue;
+      const players = list(t.players);
+      r.inventory = !!players.length && players.every(p => Array.isArray(p.inventory?.items ?? p.inventory ?? p.game?.inventory));
+      for (const p of players) {
+        const inv = list(p.inventory?.items ?? p.inventory ?? p.game?.inventory);
+        const meta = game.players.get(str(p.id));
+        for (const item of inv) {
+          const weapon = weaponOf(item) || weaponOf(item.id);
+          if (!weapon) continue;
+          addHolder(r,nameOf(p) || meta?.player || "Unknown",titleCase(nameOf(p.character)) || meta?.agent || "Unknown",weapon,true);
         }
       }
     }
   }
 
-  function resolveTeamName(actorState, fallbackTeam) {
-    if (actorState?.teamName) return String(actorState.teamName).trim();
-    if (fallbackTeam) return String(fallbackTeam).trim();
-    const tid = actorState?.teamId ? String(actorState.teamId) : playerMetaById.get(String(actorState?.id || ""))?.teamId;
-    if (tid && teamNamesById.has(tid)) return teamNamesById.get(tid);
-    return "Imported Team";
+  function resolveOutcome(ev, round, stateTeams) {
+    const actor = ev.type === "team-won-round" ? ev.actor?.state : null;
+    const id = ev.winnerTeamId ?? ev.winningTeamId ?? ev.winner?.id ?? ev.winnerTeam?.id ??
+      ev.target?.state?.["winnerTeamId"] ?? actor?.id;
+    const winner = ev.winnerTeam ?? ev.winner ?? actor?.name ?? (ev.type === "team-won-round" ? ev.team : null);
+    // A team ID outside the known roster cannot establish a loss.
+    const name = names.get(str(id)) || names.get(str(winner)) || nameOf(winner);
+    if (name) {
+      round.winner = name;
+      for (const [team,r] of round.teams) r.won = same(team,name);
+    }
+    for (const team of list(stateTeams)) {
+      const r = round.teams.get(nameOf(team) || names.get(str(team.id)));
+      if (r && typeof team.roundWon === "boolean") r.won = team.roundWon;
+    }
   }
 
-  function resolvePlayerInfo(actorState, fallbackPlayer, fallbackAgent) {
-    const pid = String(actorState?.id || "");
-    const meta = playerMetaById.get(pid);
-    return {
-      player: String(actorState?.name || fallbackPlayer || meta?.name || "Player").trim(),
-      agent: titleCase(actorState?.character?.name || fallbackAgent || meta?.agent || "Cypher"),
-    };
-  }
+  function processEvent(ev, env, stateGames) {
+    if (!record(ev)) { diagnostics.invalid++; return; }
+    const type = str(ev.type);
+    const eventId = str(ev.id ?? ev.grid_event_id);
+    if (eventId && seen.has(eventId)) { diagnostics.duplicates++; return; }
+    if (eventId) seen.add(eventId);
+    // Some GRID envelopes carry the only roster on a game-level metadata
+    // event. Read that snapshot even if the event itself is not a tactic.
+    const gameList = ev.seriesState && ev !== env ? metadata(ev.seriesState) : stateGames;
+    const start = type.endsWith("-started-round") || type === "round-started";
+    const freeze = type === "round-ended-freezetime";
+    const end = ["team-won-round","round-ended","game-ended-round","round-finished"].includes(type);
+    const utility = type === "player-used-ability" || ev.target?.type === "ability" || (!type && ev.ability);
+    const kill = type === "player-killed-player";
+    const hold = type === "player-held-sniper" || (!type && weaponOf(ev.weapon));
+    if (!(start || freeze || end || utility || kill || hold)) { diagnostics.unknown++; return; }
+    const supp = utility ? supplements.get(eventId) : null;
+    const sid = str(supp?.game_id);
+    const explicitMap = ev.map ?? env.map;
+    const explicitId = str(ev.gameId ?? ev.game_id ?? env.gameId ?? env.game_id);
+    if (sid && explicitId && sid !== explicitId) { diagnostics.conflicts++; return; }
+    // The newest game in seriesState is not necessarily the game of a
+    // delayed cast. Keep the cursor on the active game after this event.
+    const linked = sid && gameIds.get(sid);
+    if (linked && explicitMap && linked.map && nameOf(explicitMap).toLowerCase() !== linked.map) {
+      diagnostics.conflicts++;
+      return;
+    }
+    if (explicitId) currentId = explicitId;
+    if (!explicitId && !linked && !gameList.length && explicitMap && gameIds.get(currentId)?.map && nameOf(explicitMap).toLowerCase() !== gameIds.get(currentId).map) {
+      currentId = `map-${games.length}`;
+    }
+    currentId ||= "default";
+    const game = linked || gameFor(currentId);
+    if (sid && sid !== game.id && game.id !== "default") { diagnostics.conflicts++; return; }
+    updateMap(game,explicitMap);
+    const active = gameList.find(g => str(g.id) === game.id) || (gameList.length===1 && !gameList[0].id ? gameList[0] : null);
+    const stateTeams = active?.teams ?? ev.teams ?? env.teams;
+    const stamp = timeOf(ev.occurredAt ?? env.occurredAt);
+    if (!Object.hasOwn(VAL_MAPS,game.map)) { diagnostics.unsupportedMaps++; return; }
 
-  function computeRoundSec(envOccurredAt, explicitClock) {
-    if (explicitClock !== undefined && explicitClock !== null && Number.isFinite(Number(explicitClock))) {
-      return Number(explicitClock);
+    const roundSequence = start || freeze || end || ev.target?.type === "round" ? ev.target?.state?.sequenceNumber : undefined;
+    const number = Number(ev.roundNumber ?? ev.round?.number ?? env.roundNumber ?? roundSequence);
+    const numbered = Number.isSafeInteger(number) && number > 0;
+    let round = numbered ? game.rounds.find(r => r.number === number) : game.rounds.at(-1);
+    const next = !round || (start && !numbered) || (freeze && round.freeze && !numbered);
+    if (next) {
+      const ordinal = numbered ? number : start || freeze ? (round?.number || 0) + 1 : 0;
+      round = openRound(game,ordinal, start || freeze ? stamp : NaN);
     }
-    const ts = envOccurredAt ? Date.parse(envOccurredAt) : NaN;
-    if (Number.isFinite(ts) && Number.isFinite(roundLiveStartMs)) {
-      return Math.max(0, Math.round((ts - roundLiveStartMs) / 1000));
+    if (start || freeze) {
+      if (freeze) round.freeze = true;
+      if (Number.isFinite(stamp)) round.stamp = stamp;
+      snapshot(game,round,stateTeams,freeze);
+      if (nameOf(ev.team)) {
+        const r = ensureTeam(round,nameOf(ev.team),sideOf(ev.side));
+        r.buy = resolveBuy(ev,round.number);
+      }
+      return;
     }
-    return 12;
+    if (end) { resolveOutcome(ev,round,stateTeams); return; }
+    const actor = ev.actor?.state || {};
+    const meta = game.players.get(str(actor.id));
+    const team = str(actor.teamName) || nameOf(ev.team) || names.get(str(actor.teamId ?? ev.teamId)) || meta?.team;
+    if (!team) { diagnostics.invalid++; return; }
+    const side = sideOf(actor.side || ev.side || game.teams.get(team)?.side);
+    const r = ensureTeam(round,team,side);
+    const buy = resolveBuy(ev,0);
+    if (buy !== "Unknown") r.buy = buy;
+    if (typeof ev.roundWon === "boolean") r.won = ev.roundWon;
+    const player = nameOf(actor) || str(ev.player) || meta?.player || "Unknown";
+    const agent = titleCase(nameOf(actor.character) || str(ev.agent) || meta?.agent) || "Unknown";
+    const weapon = kill ? readKill(ev,actor,game) : weaponOf(ev.weapon);
+    if ((kill || hold) && !weapon) { if (hold) diagnostics.invalid++; return; }
+    const joined = supp?.interpolated?.position ?? supp?.position;
+    const pos = joined || ev.position || at(actor);
+    const known = VAL_MAPS[game.map].callouts.find(c => same(c.name,str(ev.callout)));
+    const projected = pos ? projectPosition(game.map,pos,game.bounds) : known;
+    if (!projected) {
+      if (pos) diagnostics.outOfBounds++;
+      else diagnostics.invalid++;
+      return;
+    }
+    const {x,y} = projected;
+    const callout = known?.name || resolveNearestCallout(game.map,x,y).name;
+    const explicit = ev.roundClockSec ?? ev.round_clock_sec ?? supp?.round_clock_sec;
+    const elapsed = ((Number.isFinite(stamp) ? stamp : timeOf(supp?.occurred_at)) - round.stamp) / 1000;
+    const seconds = (Number.isFinite(explicit) || typeof explicit === "string" && explicit.trim()) ? Number(explicit) : Math.round(elapsed);
+    const second = seconds >= 0 && seconds <= 3600 ? seconds : null;
+    if (second === null) diagnostics.untimed++;
+    const roundPhase = classifyPhase(second);
+    const base = { agent, player, x, y, callout, roundPhase, second };
+    if (utility) {
+      const raw = nameOf(ev.target?.state) || nameOf(ev.ability) || nameOf(supp?.ability);
+      if (!raw) { diagnostics.invalid++; return; }
+      const info = classifyAbility(raw);
+      if (supp) diagnostics.joined++;
+      const basis = joined ? "Supplement cast origin" : ev.position ? "Event position" : pos ? "Caster origin" : "Named callout";
+      r.observations.push({ ...base, ability:info.name, category:info.category, basis });
+    } else {
+      const target = at(ev.target?.state);
+      const hit = target ? projectPosition(game.map,target,game.bounds) : null;
+      if (target && !hit) diagnostics.outOfBounds++;
+      const vector = [ev.dx,ev.dy].every(v => Number.isFinite(v) && Math.abs(v) <= 1000);
+      const dx = hit ? hit.x-x : vector ? ev.dx : 0, dy = hit ? hit.y-y : vector ? ev.dy : 0;
+      const angleStyle = STYLES.includes(ev.angleStyle) ? ev.angleStyle : "unclassified";
+      const basis = kill ? (hit ? "Kill vector" : "Kill origin") : dx || dy ? "Reported sightline" : "Hold position";
+      addHolder(r,player,agent,weapon,false);
+      r.observations.push({ ...base, weapon, dx, dy, angleStyle, basis });
+    }
   }
 
   function processEnvelope(env) {
-    if (!env || typeof env !== "object") return;
-    const events = Array.isArray(env.events) ? env.events : [env];
-    for (const ev of events) {
-      if (!ev || typeof ev !== "object") continue;
-      const type = String(ev.type || "");
-
-      if (ev.seriesState) ingestStateMetadata(ev.seriesState);
-      if (ev.map || env.map) {
-        currentMap = String(ev.map || env.map).toLowerCase();
+    if (Array.isArray(env)) {
+      for (const item of env) {
+        if (record(item)) processEnvelope(item);
+        else diagnostics.invalid++;
       }
-
-      if (type === "game-started-round" || type.includes("started-round")) {
-        roundCounter += 1;
-        roundLiveStartMs = env.occurredAt ? Date.parse(env.occurredAt) : null;
-      }
-      if (type === "round-ended-freezetime") {
-        roundLiveStartMs = env.occurredAt ? Date.parse(env.occurredAt) : roundLiveStartMs;
-        // Inspect full state inventory for real Operator / Outlaw buys at round start
-        const gList = ev.seriesState?.games || [];
-        const activeG = gList[gList.length - 1];
-        if (activeG?.teams) {
-          const rKey = `${activeG.id || currentGameId}:${roundCounter}`;
-          const mId = normalizeMapId(activeG.map?.name || currentMap);
-          const bounds = activeG.map?.bounds || currentBounds;
-          for (const t of activeG.teams) {
-            const tName = String(t.name || teamNamesById.get(String(t.id)) || "").trim();
-            if (!tName) continue;
-            if (!teamRoundsSeen.has(tName)) teamRoundsSeen.set(tName, new Set());
-            teamRoundsSeen.get(tName).add(rKey);
-            for (const p of t.players || []) {
-              const inv = Array.isArray(p.inventory) ? p.inventory : p.inventory?.items || [];
-              const sniperItem = inv.find((item) => /operator|outlaw/i.test(String(item?.id || item?.name || "")));
-              if (sniperItem) {
-                if (!sniperBuyRounds.has(tName)) sniperBuyRounds.set(tName, new Set());
-                sniperBuyRounds.get(tName).add(rKey);
-                if (p.position && Number.isFinite(Number(p.position.x))) {
-                  const norm = worldToMapNormalized(mId, p.position.x, p.position.y, bounds);
-                  const callout = resolveNearestCallout(mId, norm.x, norm.y).name;
-                  teamCounts.set(tName, (teamCounts.get(tName) || 0) + 1);
-                  rawSnipers.push({
-                    team: tName,
-                    map: mId,
-                    side: normalizeSide(t.side),
-                    roundPhase: "0-20s",
-                    weapon: /outlaw/i.test(String(sniperItem.id || sniperItem.name)) ? "Outlaw" : "Operator",
-                    agent: titleCase(p.character?.name || playerMetaById.get(String(p.id))?.agent || "Jett"),
-                    player: String(p.name || "Duelist").trim(),
-                    x: norm.x,
-                    y: norm.y,
-                    dx: 12,
-                    dy: normalizeSide(t.side) === "defense" ? 110 : -110,
-                    callout,
-                    angleStyle: "aggressive",
-                  });
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // 1) Official GRID player-used-ability + val-ability-supplements (grid_event_id join)
-      if (type === "player-used-ability" || ev.ability || ev.target?.type === "ability") {
-        const actorState = ev.actor?.state || {};
-        const team = resolveTeamName(actorState, ev.team);
-        teamCounts.set(team, (teamCounts.get(team) || 0) + 1);
-        const supp = supplementMap.get(String(ev.id || ev.grid_event_id || ""));
-        const pos =
-          supp?.interpolated?.position ||
-          supp?.position ||
-          ev.position ||
-          actorState?.game?.position ||
-          actorState?.position ||
-          { x: 1800, y: -5200 };
-        const mapId = normalizeMapId(mapNameByGameId.get(String(supp?.game_id || currentGameId)) || currentMap);
-        const bounds = mapBoundsByGameId.get(String(supp?.game_id || currentGameId)) || currentBounds;
-        const norm = pos.normalized ? { x: pos.x, y: pos.y } : worldToMapNormalized(mapId, pos.x, pos.y, bounds);
-        const callout = ev.callout || resolveNearestCallout(mapId, norm.x, norm.y).name;
-        const abilityInfo = classifyAbility(ev.target?.state?.name || ev.ability || supp?.ability);
-        const { player, agent } = resolvePlayerInfo(actorState, ev.player, ev.agent);
-        const roundSec = computeRoundSec(env.occurredAt || supp?.occurred_at, ev.roundClockSec ?? supp?.round_clock_sec);
-        rawUtility.push({
-          team,
-          map: mapId,
-          side: normalizeSide(actorState.side || ev.side),
-          roundPhase: classifyPhase(roundSec),
-          agent,
-          player,
-          ability: abilityInfo.name,
-          category: abilityInfo.category,
-          x: norm.x,
-          y: norm.y,
-          callout,
-        });
-      }
-
-      // 2) Official GRID Operator / Outlaw sniper kills (exact shooter->victim vector!)
-      if (type === "player-killed-player") {
-        const actorState = ev.actor?.state || {};
-        const wk =
-          ev.actor?.stateDelta?.game?.weaponKills ||
-          ev.actor?.stateDelta?.series?.weaponKills ||
-          actorState?.game?.weaponKills ||
-          actorState?.series?.weaponKills ||
-          {};
-        const pkKey = `${currentGameId}:${actorState.id || actorState.name || "p"}`;
-        const prev = prevWeaponKills.get(pkKey) || { operator: 0, outlaw: 0 };
-        const opNow = Number(wk.operator || 0);
-        const outNow = Number(wk.outlaw || 0);
-        const isDelta = Boolean(ev.actor?.stateDelta?.game?.weaponKills || ev.actor?.stateDelta?.series?.weaponKills);
-        const usedWeapon =
-          (isDelta && opNow > 0) || opNow > prev.operator
-            ? "Operator"
-            : (isDelta && outNow > 0) || outNow > prev.outlaw
-            ? "Outlaw"
-            : null;
-        if (!isDelta) {
-          prevWeaponKills.set(pkKey, { operator: Math.max(prev.operator, opNow), outlaw: Math.max(prev.outlaw, outNow) });
-        }
-        if (usedWeapon) {
-          const team = resolveTeamName(actorState, ev.team);
-          teamCounts.set(team, (teamCounts.get(team) || 0) + 1);
-          const mapId = normalizeMapId(currentMap);
-          const pos = actorState?.game?.position || actorState?.position;
-          const victimPos = ev.target?.state?.game?.position || ev.target?.state?.position;
-          const norm = pos ? worldToMapNormalized(mapId, pos.x, pos.y, currentBounds) : { x: 500, y: 450 };
-          const victimNorm = victimPos ? worldToMapNormalized(mapId, victimPos.x, victimPos.y, currentBounds) : { x: norm.x + 15, y: norm.y + 110 };
-          const dx = Math.max(-180, Math.min(180, Math.round(victimNorm.x - norm.x))) || 12;
-          const dy = Math.max(-180, Math.min(180, Math.round(victimNorm.y - norm.y))) || 110;
-          const roundSec = computeRoundSec(env.occurredAt, ev.roundClockSec);
-          const phase = classifyPhase(roundSec);
-          const { player, agent } = resolvePlayerInfo(actorState, ev.player, ev.agent);
-          rawSnipers.push({
-            team,
-            map: mapId,
-            side: normalizeSide(actorState.side || ev.side),
-            roundPhase: phase,
-            weapon: usedWeapon,
-            agent,
-            player,
-            x: norm.x,
-            y: norm.y,
-            dx,
-            dy,
-            callout: resolveNearestCallout(mapId, norm.x, norm.y).name,
-            angleStyle: phase === "0-20s" ? "aggressive" : "passive",
-          });
-        }
-      }
-
-      // 3) Direct simplified sniper telemetry event (for lightweight coach packs & tests)
-      if (type === "player-held-sniper" || ev.weapon === "Operator" || ev.weapon === "Outlaw") {
-        const actorState = ev.actor?.state || {};
-        const team = resolveTeamName(actorState, ev.team);
-        teamCounts.set(team, (teamCounts.get(team) || 0) + 1);
-        const mapId = normalizeMapId(currentMap);
-        const pos = ev.position || { x: 810, y: 430, normalized: true };
-        const norm = pos.normalized ? { x: pos.x, y: pos.y } : worldToMapNormalized(mapId, pos.x, pos.y, currentBounds);
-        const callout = ev.callout || resolveNearestCallout(mapId, norm.x, norm.y).name;
-        const phase = classifyPhase(ev.roundClockSec ?? 10);
-        rawSnipers.push({
-          team,
-          map: mapId,
-          side: normalizeSide(ev.side || actorState.side),
-          roundPhase: phase,
-          weapon: ev.weapon || "Operator",
-          agent: ev.agent || "Jett",
-          player: ev.player || "Duelist",
-          x: norm.x,
-          y: norm.y,
-          dx: Number(ev.dx ?? 10),
-          dy: Number(ev.dy ?? 115),
-          callout,
-          angleStyle: ev.angleStyle || (phase === "0-20s" ? "aggressive" : "passive"),
-        });
-      }
+      return;
     }
+    if (!record(env) || (env.events != null && !Array.isArray(env.events))) { diagnostics.invalid++; return; }
+    const stateGames = metadata(env.seriesState);
+    for (const ev of env.events || [env]) processEvent(ev,env,stateGames);
   }
 
   function finalize(targetTeam = "") {
-    if (!rawUtility.length && !rawSnipers.length) {
-      throw new Error("No valid VALORANT ability or sniper events found in JSON/JSONL.");
-    }
-
-    const focusTeam =
-      targetTeam.trim() ||
-      [...teamCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ||
-      "Imported Team";
-
-    const matchTeam = (t) => t.toLowerCase() === focusTeam.toLowerCase() || t.toLowerCase().includes(focusTeam.toLowerCase());
-    const teamUtil = rawUtility.filter((r) => matchTeam(r.team));
-    const teamSnip = rawSnipers.filter((r) => matchTeam(r.team));
-
-    const totalRounds = Math.max(teamRoundsSeen.get(focusTeam)?.size || 0, roundCounter, 12);
-    const buyRounds = sniperBuyRounds.get(focusTeam)?.size || 0;
-    const computedBuyRate = buyRounds > 0 ? Number(((buyRounds / totalRounds) * 100).toFixed(1)) : 45.0;
-
-    const utilClusters = new Map();
-    for (const e of teamUtil) {
-      const k = `${e.map}|${e.side}|${e.roundPhase}|${e.agent}|${e.ability}|${e.callout}`;
-      const prev = utilClusters.get(k) || { ...e, count: 0, rounds: totalRounds };
-      prev.count += 1;
-      utilClusters.set(k, prev);
-    }
-
-    const sniperClusters = new Map();
-    for (const s of teamSnip) {
-      const k = `${s.map}|${s.side}|${s.roundPhase}|${s.weapon}|${s.player}|${s.callout}`;
-      const prev = sniperClusters.get(k) || { ...s, count: 0, rounds: totalRounds, buyRatePct: computedBuyRate };
-      prev.count += 1;
-      sniperClusters.set(k, prev);
-    }
-
-    const shortName = focusTeam
-      .split(/\s+/)
-      .map((w) => w[0])
-      .join("")
-      .toUpperCase()
-      .slice(0, 4);
-
-    return {
-      id: `grid_val_${Date.now().toString(36)}`,
-      teamName: focusTeam,
-      shortName: shortName || "GRID",
-      league: "Imported GRID VALORANT Telemetry",
-      isSelfScout: /cloud9/i.test(focusTeam),
-      matchesAnalyzed: Math.max(1, gameIdsSeen.size),
-      roundsAnalyzed: totalRounds,
-      sourceLabel: `Parsed GRID .jsonl (${teamUtil.length} ability casts, ${teamSnip.length} sniper holds)`,
-      utilityEvents: [...utilClusters.values()].sort((a, b) => b.count - a.count),
-      sniperEvents: [...sniperClusters.values()].sort((a, b) => b.count - a.count),
-    };
-  }
-
-  return { processEnvelope, finalize };
-}
-
-/**
- * Parses either:
- * - ValoSight JSON dossier / match array
- * - Official Cloud9 GRID VALORANT .jsonl event feed (+ optional ability supplement .jsonl joined on grid_event_id)
- */
-export function parseValGridOrMatchJson(rawText, supplementText = "", targetTeam = "") {
-  const text = typeof rawText === "string" ? rawText.trim() : JSON.stringify(rawText);
-  if (!text) throw new Error("Empty input. Upload or paste GRID JSON / JSONL data.");
-
-  // Case 1: Pre-structured ValoSight JSON pack
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && Array.isArray(parsed.utilityEvents)) {
-      return {
-        id: parsed.id || `imported_val_${Date.now().toString(36)}`,
-        teamName: parsed.teamName || targetTeam || "Imported Team",
-        shortName: parsed.shortName || (parsed.teamName || "IMP").slice(0, 4).toUpperCase(),
-        league: parsed.league || "Imported GRID Match Pack",
-        isSelfScout: Boolean(parsed.isSelfScout || /cloud9/i.test(parsed.teamName || targetTeam || "")),
-        matchesAnalyzed: Number(parsed.matchesAnalyzed || 1),
-        roundsAnalyzed: Number(parsed.roundsAnalyzed || 24),
-        sourceLabel: `Live Imported GRID Match Pack (${parsed.roundsAnalyzed || 24} rounds)`,
-        utilityEvents: parsed.utilityEvents,
-        sniperEvents: Array.isArray(parsed.sniperEvents) ? parsed.sniperEvents : [],
-      };
-    }
-  } catch {
-    // Fall through to JSONL stream parsing
-  }
-
-  // Build supplement lookup by grid_event_id (from official Cloud9 val-ability-supplements/*.jsonl)
-  const supplements = new Map();
-  if (supplementText && typeof supplementText === "string") {
-    for (const line of supplementText.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      try {
-        const s = JSON.parse(t);
-        if (s.grid_event_id) supplements.set(String(s.grid_event_id), s);
-      } catch {
-        // skip malformed supplement line
+    const counts = new Map();
+    const ordered = games.flatMap(g => g.rounds);
+    for (const round of ordered) {
+      for (const [team,r] of round.teams) {
+        const key = team.toLowerCase();
+        const entry = counts.get(key) || { team, count:0 };
+        entry.count += r.observations.length + r.holders.length;
+        counts.set(key,entry);
       }
     }
+    const query = targetTeam.trim().toLowerCase();
+    const choices = [...counts.values()].filter(c => c.count > 0).sort((a,b) => b.count - a.count);
+    if (!choices.length) throw new Error(`No valid VALORANT ability or sniper events. Check map, team and positions (${diagnostics.malformed} malformed lines, ${diagnostics.outOfBounds} outside map).`);
+    const partial = choices.filter(c => c.team.toLowerCase().includes(query));
+    const teamName = !query ? choices[0].team : counts.get(query)?.team || (partial.length === 1 ? partial[0].team : "");
+    if (!teamName) throw new Error(`Choose an exact team name. Available teams include ${choices.map(c => c.team).join(", ")}.`);
+
+    const rounds = [];
+    for (const game of games) {
+      const reported = game.rounds.map(r => [...r.teams].find(([team]) => same(team,teamName))?.[1]);
+      if (!reported.some(Boolean)) continue;
+      const sides = new Set(reported.filter(Boolean).map(r => r.side).filter(s => s !== "unknown"));
+      const singleSide = sides.size === 1 ? [...sides][0] : "unknown";
+      game.rounds.forEach((round,i) => {
+        let r = reported[i];
+        if (!r && round.teams.size === 0) {
+          r = { map:round.map, game:round.game, number:round.number, inventory:false, holders:[], observations:[],
+            buy:classifyBuy({number:round.number}), won:round.winner ? same(round.winner,teamName) : null, side:"unknown" };
+        }
+        if (!r) return;
+        rounds.push({ ...r, side:r.side === "unknown" ? singleSide : r.side });
+      });
+    }
+    diagnostics.unmatched = Math.max(0, diagnostics.supplements - diagnostics.joined);
+    return makeDossier({
+      teamName, roundData:rounds, diagnostics,
+      utilityEvents:groupRows(rounds,false), sniperEvents:groupRows(rounds,true),
+    }, "grid");
   }
 
-  const stream = createValGridStreamParser(supplements);
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      stream.processEnvelope(JSON.parse(trimmed));
-    } catch {
-      // skip non-JSON line
-    }
-  }
-  return stream.finalize(targetTeam);
+  return { beginSeries, parseLine, addSupplement, processEnvelope, finalize, diagnostics };
 }
 
-// 1-click realistic GRID + Ability Supplement sample (100 Thieves vs Cloud9 on Ascent)
-export const SAMPLE_VAL_GRID_PACK = {
-  id: "100t-grid-sample",
-  teamName: "100 Thieves",
-  shortName: "100T",
-  league: "Imported GRID VCT Americas Sample",
-  matchesAnalyzed: 4,
-  roundsAnalyzed: 88,
-  utilityEvents: [
-    { map: "ascent", side: "defense", roundPhase: "0-20s", agent: "Killjoy", player: "Boostio", ability: "Alarmbot", category: "placeable", x: 198, y: 508, callout: "B Main Choke", count: 34, rounds: 46 },
-    { map: "ascent", side: "defense", roundPhase: "0-20s", agent: "Killjoy", player: "Boostio", ability: "Turret", category: "placeable", x: 382, y: 298, callout: "Mid Market Door", count: 31, rounds: 46 },
-    { map: "ascent", side: "defense", roundPhase: "0-20s", agent: "Sova", player: "eeiu", ability: "Recon Bolt", category: "recon", x: 820, y: 525, callout: "A Main Choke", count: 37, rounds: 46 },
-    { map: "ascent", side: "defense", roundPhase: "20-40s", agent: "Omen", player: "zander", ability: "Dark Cover", category: "smokes", x: 565, y: 445, callout: "Mid Catwalk", count: 32, rounds: 46 },
-    { map: "ascent", side: "defense", roundPhase: "20-40s", agent: "Killjoy", player: "Boostio", ability: "Nanoswarm", category: "stall", x: 245, y: 345, callout: "B Lane / Switch", count: 27, rounds: 46 },
-    { map: "ascent", side: "attack", roundPhase: "20-40s", agent: "Sova", player: "eeiu", ability: "Recon Bolt", category: "recon", x: 785, y: 300, callout: "A Site Generator", count: 29, rounds: 42 },
-  ],
-  sniperEvents: [
-    { map: "ascent", side: "defense", roundPhase: "0-20s", weapon: "Operator", agent: "Jett", player: "Cryocells", x: 816, y: 432, dx: 8, dy: 122, callout: "A Main Choke", angleStyle: "aggressive", count: 21, rounds: 25, buyRatePct: 56.5 },
-    { map: "ascent", side: "defense", roundPhase: "20-40s", weapon: "Operator", agent: "Jett", player: "Cryocells", x: 705, y: 196, dx: 65, dy: 96, callout: "A Heaven", angleStyle: "passive", count: 16, rounds: 25, buyRatePct: 56.5 },
-    { map: "ascent", side: "defense", roundPhase: "0-20s", weapon: "Chamber", agent: "Chamber", player: "Cryocells", x: 560, y: 395, dx: -40, dy: 120, callout: "Mid Catwalk", angleStyle: "aggressive", count: 13, rounds: 25, buyRatePct: 56.5 },
-  ],
-};
+export function parseValGridOrMatchJson(rawText, supplementText = "", targetTeam = "") {
+  const stream = createValGridStreamParser();
+  const text = typeof rawText === "string" ? rawText.trim() : "";
+  if (!text && !record(rawText) && !Array.isArray(rawText)) throw new Error("Empty input. Choose a GRID JSON or JSONL feed.");
+  let parsed = rawText;
+  if (text) {
+    try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+  }
+  if (parsed?.utilityEvents != null) return readDossier(parsed,targetTeam);
+  for (const line of supplementText.split(/\r?\n/)) stream.parseLine(line,true);
+  if (parsed !== undefined) stream.processEnvelope(parsed);
+  else for (const line of text.split(/\r?\n/)) stream.parseLine(line);
+  return stream.finalize(targetTeam);
+}

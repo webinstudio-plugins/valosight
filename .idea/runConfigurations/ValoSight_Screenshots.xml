@@ -1,0 +1,6 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="ValoSight Screenshots" type="NodeJSConfigurationType" path-to-js-file="$PROJECT_DIR$/scripts/capture.mjs" working-dir="$PROJECT_DIR$">
+    <envs><env name="CUDA_VISIBLE_DEVICES" value="" /></envs>
+    <method v="2" />
+  </configuration>
+</component>
