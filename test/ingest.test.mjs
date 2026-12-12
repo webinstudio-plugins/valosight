@@ -44,6 +44,40 @@ test("an unknown event type or an ability sequence does not switch the round or 
   assert.deepEqual(d.roundData.map(r=>[r.map,r.number]),[["ascent",3]]);
   assert.equal(d.diagnostics.unknown,1);
 });
+test("60,000 generated GRID lines keep 10,000 joins isolated over 500 games and five maps",()=>{
+  const parser=createValGridStreamParser();
+  let lines=0;
+  const add=(row,supplement=false)=>{
+    parser.parseLine(JSON.stringify(row),supplement);
+    lines++;
+  };
+  for(let i=0;i<500;i++){
+    parser.beginSeries();
+    const gameId="generated-"+i, map=MAP_LIST[i%MAP_LIST.length].id;
+    // Reuse the same cast IDs in each series to exercise the reset boundary.
+    for(let r=1;r<=20;r++) add({game_id:gameId,grid_event_id:"cast"+r,ability:"trapwire",
+      interpolated:{position:position(225+r%2,500+r%3)}},true);
+    for(let r=1;r<=20;r++){
+      const side=r<=12?"defender":"attacker", team="Calibration Club";
+      add({map,gameId,team,side,roundNumber:r,type:"game-started-round"});
+      add({type:"round-ended-freezetime",gameId,roundNumber:r});
+      add({type:"future-unknown-event",id:"un"+r});
+      add({id:"cast"+r,type:"player-used-ability",roundClockSec:r%5+2,
+        actor:{state:{teamName:team,side,name:"One",character:{name:"cypher"}}},
+        target:{type:"ability",state:{name:"trapwire"}}});
+      add({type:"round-ended",winner:r%2?"Other team":team});
+    }
+  }
+  const d=parser.finalize("Calibration Club");
+  assert.equal(lines,60000);
+  assert.equal(d.matchesAnalyzed,500);
+  assert.equal(d.roundsAnalyzed,10000);
+  assert.equal(d.diagnostics.joined,10000);
+  assert.equal(d.diagnostics.unknown,10000);
+  for(const key of ["invalid","duplicates","conflicts","unmatched","outOfBounds"]) assert.equal(d.diagnostics[key],0,key);
+  assert.equal(filterUtilityEvents(d).sampleRounds,1200);
+  assert.equal(readDossier(exportDossier(d)).datasetDigest,d.datasetDigest);
+});
 test("a metadata-only game event can supply the only known roster and world bounds",()=>{
   const d=parse({events:[
     {type:"series-started-game",seriesState:{games:[game]}},

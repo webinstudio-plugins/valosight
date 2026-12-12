@@ -194,8 +194,8 @@ test("filter interactions remain composable, resettable and restorable",async()=
   assert.equal(await query(".subject h3"),"Top Mid Tiles");
   await select("buy","Full Buy");
   assert.ok(await count(".econ-row")>=5);
-  await ev("location.reload()");
-  await wait("document.readyState==='complete'&&document.querySelector('.subject h3')?.textContent==='Top Mid Tiles'");
+  await b.reload();
+  assert.equal(await query(".subject h3"),"Top Mid Tiles");
   assert.equal(await query('[data-select="buy"]',"value"),"Full Buy");
   await click('[data-action="reset"]');
   await select("agent","Cypher");
@@ -278,8 +278,8 @@ test("a reverse-order GRID pair joins locally, preserves provenance, survives re
   const local=await ev("localStorage.getItem('valosight_state_v1')");
   assert.doesNotMatch(local,/seriesState|occurredAt|grid_event_id|test-game-1/);
   assert.ok(b.requests.slice(requestCount).every(url=>url.startsWith(srv.url+"/")));
-  await ev("location.reload()");
-  await wait("document.querySelector('.source.grid')");
+  await b.reload();
+  assert.equal(await query(".source.grid"),"Imported GRID Feed");
   await click('.receipt [data-view="utility"]');
   assert.equal(await query(".map-name h2"),"Lotus");
   assert.equal(await query(".freq b"),"100.0%");

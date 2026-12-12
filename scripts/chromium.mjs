@@ -131,6 +131,26 @@ export async function chromium() {
     await wait(`location.href===${JSON.stringify(url)} && document.readyState==="complete" && !!document.querySelector(".toolbar")`);
     await settle();
   }
+  async function reload() {
+    // The previous document can still satisfy a selector immediately after
+    // Page.reload. Wait for a different top-level loader before touching DOM.
+    const loader = async () => {
+      /** @type {{frameTree:{frame:{loaderId:string}}}} */
+      const result = await send("Page.getFrameTree");
+      const id = result.frameTree.frame.loaderId;
+      if (!id) throw new Error("No top-level document loader was found.");
+      return id;
+    };
+    const previous = await loader();
+    await send("Page.reload",{loaderId:previous});
+    const started=Date.now();
+    while (await loader() === previous) {
+      if (Date.now()-started>7000) throw new Error("Chromium did not replace the previous document.");
+      await delay(20);
+    }
+    await wait("document.readyState==='complete' && !!document.querySelector('.toolbar')");
+    await settle();
+  }
   async function click(selector) {
     const pt=await evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});if(!el)return null;
       const b=el.getBoundingClientRect();if(b.top<0||b.bottom>innerHeight)el.scrollIntoView({block:"center"});
@@ -152,7 +172,7 @@ export async function chromium() {
     if (!sessionId) throw new Error("Could not attach to the test tab.");
     for (const domain of ["Runtime","Page","Log","Network"]) await send(domain+".enable");
     await resize(1440,900);
-    return {send,evaluate,wait,goto,click,resize,screenshot,settle,errors,requests,downloads,close,version,user};
+    return {send,evaluate,wait,goto,reload,click,resize,screenshot,settle,errors,requests,downloads,close,version,user};
   }
   try { return await attach(); } catch (e) { await close(); throw e; }
 }
